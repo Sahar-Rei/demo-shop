@@ -1,0 +1,259 @@
+rules_version = '2';
+
+// Everything not matched below is denied by default.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Identity ----------
+
+    function signedIn() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider == 'google.com';
+    }
+
+    // Must match ADMIN_EMAIL in src/rbac/constants.ts.
+    function isAdminIdentity() {
+      return signedIn()
+        && request.auth.token.email == 'mrsahargames0@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function auditPath(id) {
+      return /databases/$(database)/documents/roleAudit/$(id);
+    }
+
+    function myRole() {
+      return get(userPath(request.auth.uid)).data.role;
+    }
+
+    // Admin needs BOTH the locked identity and the stored role.
+    function isAdmin() {
+      return isAdminIdentity() && myRole() == 'admin';
+    }
+
+    function isSeller() {
+      return signedIn() && myRole() == 'seller';
+    }
+
+    // ---------- Field validation ----------
+
+    function isText(value, min, max) {
+      return value is string && value.size() >= min && value.size() <= max;
+    }
+
+    function isCents(value) {
+      return value is int && value > 0 && value <= 100000000;
+    }
+
+    function isStock(value) {
+      return value is int && value >= 0 && value <= 1000000;
+    }
+
+    function isHttpsUrl(value) {
+      return isText(value, 9, 2000) && value.matches('https://.+');
+    }
+
+    function validListing(d) {
+      return isText(d.title, 1, 200)
+        && isText(d.description, 0, 2000)
+        && isText(d.category, 1, 60)
+        && isCents(d.priceCents)
+        && isStock(d.stock)
+        && isHttpsUrl(d.imageUrl);
+    }
+
+    // ---------- users ----------
+
+    match /users/{userId} {
+
+      function validProfile() {
+        let d = request.resource.data;
+        return d.keys().hasOnly(
+            ['email', 'displayName', 'photoURL', 'role', 'createdAt', 'lastLoginAt', 'lastAuditId'])
+          && isText(d.displayName, 0, 200)
+          && isText(d.photoURL, 0, 2000);
+      }
+
+      // Own login refresh. The role cannot change, except that the locked
+      // admin identity may repair its own document to "admin".
+      function selfUpdate() {
+        let d = request.resource.data;
+        return signedIn()
+          && request.auth.uid == userId
+          && d.diff(resource.data).affectedKeys().hasOnly(
+              ['email', 'displayName', 'photoURL', 'lastLoginAt', 'role'])
+          && d.email == request.auth.token.email
+          && (d.role == resource.data.role || (isAdminIdentity() && d.role == 'admin'))
+          && validProfile();
+      }
+
+      // Admin moves another account between client and seller, and only
+      // together with a matching audit entry in the same atomic write.
+      function adminRoleChange() {
+        let d = request.resource.data;
+        return isAdmin()
+          && userId != request.auth.uid
+          && resource.data.email != 'mrsahargames0@gmail.com'
+          && d.diff(resource.data).affectedKeys().hasOnly(['role', 'lastAuditId'])
+          && resource.data.role in ['client', 'seller']
+          && d.role in ['client', 'seller']
+          && d.role != resource.data.role
+          && getAfter(auditPath(d.lastAuditId)).data.targetUid == userId
+          && getAfter(auditPath(d.lastAuditId)).data.to == d.role
+          && getAfter(auditPath(d.lastAuditId)).data.at == request.time;
+      }
+
+      allow get: if signedIn() && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if signedIn()
+        && request.auth.uid == userId
+        && request.resource.data.keys().hasAll(
+            ['email', 'displayName', 'photoURL', 'role', 'createdAt'])
+        && !('lastAuditId' in request.resource.data)
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.role == (isAdminIdentity() ? 'admin' : 'client')
+        && request.resource.data.createdAt == request.time
+        && validProfile();
+
+      allow update: if selfUpdate() || adminRoleChange();
+      allow delete: if false;
+    }
+
+    // ---------- roleAudit (append-only) ----------
+
+    match /roleAudit/{auditId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasOnly(['actorUid', 'targetUid', 'from', 'to', 'at'])
+        && request.resource.data.actorUid == request.auth.uid
+        && request.resource.data.at == request.time
+        && request.resource.data.from == get(userPath(request.resource.data.targetUid)).data.role
+        && getAfter(userPath(request.resource.data.targetUid)).data.role == request.resource.data.to
+        && getAfter(userPath(request.resource.data.targetUid)).data.lastAuditId == auditId;
+      allow update, delete: if false;
+    }
+
+    // ---------- productOverrides (API overrides + admin store items) ----------
+
+    match /productOverrides/{key} {
+
+      function validOverride() {
+        let d = request.resource.data;
+        return key.matches('api_[a-z]+_[0-9]+')
+          && d.keys().hasOnly(
+              ['kind', 'title', 'priceCents', 'stock', 'hidden', 'updatedAt', 'updatedBy'])
+          && (!('title' in d) || isText(d.title, 1, 200))
+          && (!('priceCents' in d) || isCents(d.priceCents))
+          && (!('stock' in d) || isStock(d.stock));
+      }
+
+      function validCustom() {
+        let d = request.resource.data;
+        return key.matches('store_.+')
+          && d.keys().hasOnly(['kind', 'title', 'description', 'category', 'priceCents',
+              'stock', 'imageUrl', 'hidden', 'updatedAt', 'updatedBy'])
+          && validListing(d);
+      }
+
+      // Public: the storefront needs overrides before it can show a price.
+      allow read: if true;
+
+      allow create, update: if isAdmin()
+        && request.resource.data.hidden is bool
+        && request.resource.data.updatedBy == request.auth.uid
+        && request.resource.data.updatedAt == request.time
+        && ((request.resource.data.kind == 'override' && validOverride())
+          || (request.resource.data.kind == 'custom' && validCustom()));
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------- sellerProducts ----------
+
+    match /sellerProducts/{productId} {
+
+      function validSellerProduct() {
+        let d = request.resource.data;
+        return d.keys().hasOnly(['sellerId', 'sellerName', 'title', 'description', 'category',
+              'priceCents', 'stock', 'imageUrl', 'createdAt', 'updatedAt'])
+          && d.sellerId == request.auth.uid
+          && isText(d.sellerName, 1, 100)
+          && d.updatedAt == request.time
+          && validListing(d);
+      }
+
+      allow read: if true;
+
+      allow create: if isSeller()
+        && validSellerProduct()
+        && request.resource.data.createdAt == request.time;
+
+      // Ownership is checked on the stored document and cannot be transferred.
+      allow update: if isSeller()
+        && resource.data.sellerId == request.auth.uid
+        && validSellerProduct()
+        && request.resource.data.createdAt == resource.data.createdAt;
+
+      allow delete: if isSeller() && resource.data.sellerId == request.auth.uid;
+    }
+
+    // ---------- orders (immutable) ----------
+
+    match /orders/{orderId} {
+
+      function ownOrderId() {
+        return orderId.matches(request.auth.uid + '_[A-Za-z0-9-]{16,64}');
+      }
+
+      function validShipping(s) {
+        return s.keys().hasOnly(
+            ['fullName', 'line1', 'line2', 'city', 'postalCode', 'country', 'phone'])
+          && isText(s.fullName, 1, 100)
+          && isText(s.line1, 1, 200)
+          && isText(s.line2, 0, 200)
+          && isText(s.city, 1, 100)
+          && isText(s.postalCode, 1, 20)
+          && isText(s.country, 1, 60)
+          && isText(s.phone, 7, 20);
+      }
+
+      // LIMITATION: rules cannot loop over items, so line prices and the
+      // subtotal are NOT verified here. Real payments need a trusted backend.
+      function validOrder() {
+        let d = request.resource.data;
+        return d.keys().hasOnly(['buyerUid', 'buyerEmail', 'status', 'items', 'subtotalCents',
+              'shippingCents', 'totalCents', 'shipping', 'paymentMethod', 'paymentRef',
+              'createdAt'])
+          && d.buyerUid == request.auth.uid
+          && d.buyerEmail == request.auth.token.email
+          && d.status == 'PAID_DEMO'
+          && d.items is list && d.items.size() >= 1 && d.items.size() <= 50
+          && d.subtotalCents is int && d.subtotalCents > 0
+          && d.shippingCents == (d.subtotalCents >= 5000 ? 0 : 599)
+          && d.totalCents == d.subtotalCents + d.shippingCents
+          && validShipping(d.shipping)
+          && d.paymentMethod in ['demo_visa', 'demo_mastercard', 'demo_wallet']
+          && d.paymentRef is string && d.paymentRef.matches('DEMO-[A-Z0-9]{8}')
+          && d.createdAt == request.time;
+      }
+
+      // The "missing document" branch lets the idempotency transaction check
+      // for its own order ID before creating it.
+      allow get: if signedIn() && (
+        resource == null
+          ? ownOrderId()
+          : (resource.data.buyerUid == request.auth.uid || isAdmin()));
+
+      allow list: if signedIn()
+        && (resource.data.buyerUid == request.auth.uid || isAdmin());
+
+      allow create: if signedIn() && ownOrderId() && validOrder();
+      allow update, delete: if false;
+    }
+  }
+}
